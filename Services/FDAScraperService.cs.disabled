@@ -1,0 +1,287 @@
+using FDAOrangeBookApp.Models;
+using HtmlAgilityPack;
+using System.Text;
+
+namespace FDAOrangeBookApp.Services
+{
+    public class FDAScraperService
+    {
+        private const string SEARCH_URL = "https://www.accessdata.fda.gov/scripts/cder/ob/search_product.cfm";
+        private readonly HttpClient _httpClient;
+        private readonly ILogger<FDAScraperService> _logger;
+
+        public FDAScraperService(HttpClient httpClient, ILogger<FDAScraperService> logger)
+        {
+            _httpClient = httpClient;
+            _logger = logger;
+            
+            // Set more comprehensive headers to mimic a real browser
+            _httpClient.DefaultRequestHeaders.Add("User-Agent", 
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36");
+            _httpClient.DefaultRequestHeaders.Add("Accept", 
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8");
+            _httpClient.DefaultRequestHeaders.Add("Accept-Language", "en-US,en;q=0.5");
+            _httpClient.DefaultRequestHeaders.Add("Accept-Encoding", "gzip, deflate");
+            _httpClient.DefaultRequestHeaders.Add("DNT", "1");
+            _httpClient.DefaultRequestHeaders.Add("Connection", "keep-alive");
+            _httpClient.DefaultRequestHeaders.Add("Upgrade-Insecure-Requests", "1");
+        }
+
+        public async Task<List<DrugProduct>> SearchProductAsync(string productName)
+        {
+            try
+            {
+                // Use POST method instead of GET, as that's how the form typically works
+                var formData = new FormUrlEncodedContent(new[]
+                {
+                    new KeyValuePair<string, string>("DrugName", productName.Trim()),
+                    new KeyValuePair<string, string>("Search_Button", "Submit"),
+                    new KeyValuePair<string, string>("pagesize", "100") // Get more results
+                });
+                
+                _logger.LogInformation("Searching for product: {ProductName}", productName);
+                
+                var response = await _httpClient.PostAsync(SEARCH_URL, formData);
+                response.EnsureSuccessStatusCode();
+                
+                var html = await response.Content.ReadAsStringAsync();
+                
+                _logger.LogInformation("Response HTML length: {Length}", html.Length);
+                
+                // Log a portion of the HTML for debugging
+                if (html.Length > 0)
+                {
+                    var sample = html.Substring(0, Math.Min(1000, html.Length));
+                    _logger.LogInformation("HTML Sample: {Html}", sample);
+                }
+                
+                var results = ParseResults(html);
+                
+                _logger.LogInformation("Found {Count} results for {ProductName}", results.Count, productName);
+                
+                return results;
+            }
+            catch (HttpRequestException httpEx)
+            {
+                _logger.LogError(httpEx, "HTTP error searching for product: {ProductName}. Status: {StatusCode}", 
+                    productName, httpEx.Data["StatusCode"]);
+                
+                // Try fallback GET method
+                return await SearchProductWithGetAsync(productName);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error searching for product: {ProductName}", productName);
+                throw;
+            }
+        }
+
+        private async Task<List<DrugProduct>> SearchProductWithGetAsync(string productName)
+        {
+            try
+            {
+                _logger.LogInformation("Trying GET method fallback for: {ProductName}", productName);
+                
+                var url = $"{SEARCH_URL}?DrugName={Uri.EscapeDataString(productName)}&Search_Button=Submit";
+                _logger.LogInformation("Fallback GET URL: {Url}", url);
+                
+                var response = await _httpClient.GetAsync(url);
+                response.EnsureSuccessStatusCode();
+                
+                var html = await response.Content.ReadAsStringAsync();
+                return ParseResults(html);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Fallback GET method also failed for product: {ProductName}", productName);
+                return new List<DrugProduct>();
+            }
+        }
+
+        private List<DrugProduct> ParseResults(string html)
+        {
+            var results = new List<DrugProduct>();
+            var doc = new HtmlDocument();
+            doc.LoadHtml(html);
+
+            // Check for bot detection/CAPTCHA challenges
+            if (html.Contains("Challenge Validation") || html.Contains("sec-cpt-if") || html.Contains("captcha"))
+            {
+                _logger.LogWarning("FDA website is showing CAPTCHA/challenge validation - requests are being blocked");
+                throw new HttpRequestException("FDA website is blocking automated requests with CAPTCHA. This is common with government sites to prevent scraping.");
+            }
+
+            // Check if we got an error page or rate limiting
+            if (html.Contains("FDA Apology") || html.Contains("excessive-requests"))
+            {
+                _logger.LogWarning("FDA returned rate limiting/apology page");
+                throw new HttpRequestException("FDA website is rate limiting requests. Please try again later.");
+            }
+
+            // Look for various table patterns that might contain results
+            var possibleSelectors = new[]
+            {
+                "//table[@class='table-bordered']",
+                "//table[contains(@class, 'table')]",
+                "//table[contains(@class, 'results')]",
+                "//table[contains(@class, 'data')]",
+                "//table[contains(@class, 'orange')]",
+                "//div[contains(@class, 'results')]//table",
+                "//form//table",
+                "//table[.//th[contains(text(), 'Active Ingredient')]]",
+                "//table[.//th[contains(text(), 'Proprietary Name')]]",
+                "//table[.//th[contains(text(), 'Application')]]",
+                "//table"
+            };
+
+            HtmlNode? resultsTable = null;
+            string usedSelector = "";
+
+            foreach (var selector in possibleSelectors)
+            {
+                resultsTable = doc.DocumentNode.SelectSingleNode(selector);
+                if (resultsTable != null)
+                {
+                    usedSelector = selector;
+                    _logger.LogInformation("Found results table using selector: {Selector}", selector);
+                    break;
+                }
+            }
+
+            if (resultsTable == null)
+            {
+                _logger.LogWarning("No results table found with any selector");
+                
+                // Log available tables for debugging
+                var allTables = doc.DocumentNode.SelectNodes("//table");
+                if (allTables != null)
+                {
+                    _logger.LogInformation("Found {Count} total tables in HTML", allTables.Count);
+                    for (int i = 0; i < Math.Min(allTables.Count, 3); i++)
+                    {
+                        var tbl = allTables[i];
+                        var tableClass = tbl.GetAttributeValue("class", "no-class");
+                        var tableId = tbl.GetAttributeValue("id", "no-id");
+                        var innerText = tbl.InnerText?.Trim().Substring(0, Math.Min(200, tbl.InnerText?.Length ?? 0));
+                        _logger.LogInformation("Table {Index} - Class: {Class}, ID: {Id}, Content: {Content}", 
+                            i, tableClass, tableId, innerText);
+                    }
+                }
+                
+                return results;
+            }
+
+            // Analyze table structure
+            var headerRow = resultsTable.SelectSingleNode(".//tr[1]") ?? resultsTable.SelectSingleNode(".//thead//tr");
+            var dataRows = resultsTable.SelectNodes(".//tr")?.Skip(1).ToList() ?? 
+                          resultsTable.SelectNodes(".//tbody//tr")?.ToList();
+
+            if (headerRow != null)
+            {
+                var headers = headerRow.SelectNodes(".//th | .//td")?.Select(h => CleanText(h.InnerText)).ToList();
+                if (headers != null)
+                {
+                    _logger.LogInformation("Table headers: {Headers}", string.Join(" | ", headers));
+                }
+            }
+
+            if (dataRows == null || !dataRows.Any())
+            {
+                _logger.LogWarning("No data rows found in table");
+                return results;
+            }
+
+            _logger.LogInformation("Processing {Count} data rows", dataRows.Count);
+
+            foreach (var row in dataRows)
+            {
+                var cols = row.SelectNodes(".//td")?.ToList();
+                
+                if (cols == null)
+                {
+                    _logger.LogDebug("Row has no columns, skipping");
+                    continue;
+                }
+
+                _logger.LogDebug("Row has {Count} columns", cols.Count);
+
+                // Handle different column layouts
+                DrugProduct? product = null;
+
+                if (cols.Count >= 8)
+                {
+                    // Standard 8+ column layout
+                    product = new DrugProduct
+                    {
+                        ActiveIngredient = CleanText(cols[0].InnerText),
+                        ProprietaryName = CleanText(cols[1].InnerText),
+                        ApplicationNumber = ExtractLinkText(cols[2]),
+                        DosageForm = CleanText(cols[3].InnerText),
+                        Route = CleanText(cols[4].InnerText),
+                        Strength = CleanText(cols[5].InnerText),
+                        RsRldStatus = CleanText(cols[6].InnerText),
+                        ApplicationHolder = CleanText(cols[7].InnerText)
+                    };
+                }
+                else if (cols.Count >= 6)
+                {
+                    // Reduced column layout
+                    product = new DrugProduct
+                    {
+                        ActiveIngredient = CleanText(cols[0].InnerText),
+                        ProprietaryName = CleanText(cols[1].InnerText),
+                        ApplicationNumber = ExtractLinkText(cols[2]),
+                        DosageForm = CleanText(cols[3].InnerText),
+                        Strength = CleanText(cols[4].InnerText),
+                        ApplicationHolder = CleanText(cols[5].InnerText),
+                        Route = "Not specified",
+                        RsRldStatus = "Not specified"
+                    };
+                }
+
+                if (product != null && !string.IsNullOrWhiteSpace(product.ActiveIngredient))
+                {
+                    results.Add(product);
+                    _logger.LogDebug("Added product: {ActiveIngredient} - {ProprietaryName}", 
+                        product.ActiveIngredient, product.ProprietaryName);
+                }
+            }
+
+            _logger.LogInformation("Successfully parsed {Count} products from table", results.Count);
+            return results;
+        }
+
+        private string ExtractLinkText(HtmlNode cell)
+        {
+            var link = cell.SelectSingleNode(".//a");
+            return link != null ? CleanText(link.InnerText) : CleanText(cell.InnerText);
+        }
+
+        private string CleanText(string text)
+        {
+            return text?.Trim().Replace("\n", " ").Replace("\r", "").Replace("  ", " ") ?? string.Empty;
+        }
+
+        public string GenerateCsv(List<DrugProduct> products)
+        {
+            var csv = new StringBuilder();
+            
+            csv.AppendLine("Active Ingredient,Proprietary Name,Application Number,Dosage Form,Route,Strength,RS/RLD Status,Application Holder");
+            
+            foreach (var product in products)
+            {
+                csv.AppendLine($"\"{EscapeCsv(product.ActiveIngredient)}\",\"{EscapeCsv(product.ProprietaryName)}\"," +
+                              $"\"{EscapeCsv(product.ApplicationNumber)}\",\"{EscapeCsv(product.DosageForm)}\"," +
+                              $"\"{EscapeCsv(product.Route)}\",\"{EscapeCsv(product.Strength)}\"," +
+                              $"\"{EscapeCsv(product.RsRldStatus)}\",\"{EscapeCsv(product.ApplicationHolder)}\"");
+            }
+            
+            return csv.ToString();
+        }
+
+        private string EscapeCsv(string value)
+        {
+            return value.Replace("\"", "\"\"");
+        }
+    }
+}

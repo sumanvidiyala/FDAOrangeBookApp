@@ -1,0 +1,248 @@
+using FDAOrangeBookApp.Models;
+using Microsoft.Extensions.Caching.Memory;
+using System.Text;
+using System.IO.Compression;
+
+namespace FDAOrangeBookApp.Services
+{
+    /// <summary>
+    /// Service that downloads and parses actual FDA Orange Book data files
+    /// This is the recommended approach for production applications
+    /// </summary>
+    public class FDADataFileService
+    {
+        // Official FDA Orange Book data files (updated monthly)
+        private const string FDA_PRODUCTS_ZIP_URL = "https://www.fda.gov/media/76860/download"; // products.zip
+        private const string FDA_EXCLUSIVITY_ZIP_URL = "https://www.fda.gov/media/89083/download"; // exclusivity.zip
+        private const string FDA_PATENTS_ZIP_URL = "https://www.fda.gov/media/76861/download"; // patent.zip
+        
+        private readonly HttpClient _httpClient;
+        private readonly ILogger<FDADataFileService> _logger;
+        private readonly IMemoryCache _cache;
+        private const string PRODUCTS_CACHE_KEY = "FDA_PRODUCTS_FULL_DATA";
+        private const int CACHE_HOURS = 24; // Cache for 24 hours since FDA updates monthly
+
+        public FDADataFileService(HttpClient httpClient, ILogger<FDADataFileService> logger, IMemoryCache cache)
+        {
+            _httpClient = httpClient;
+            _logger = logger;
+            _cache = cache;
+            
+            // Set reasonable timeout for large file downloads
+            _httpClient.Timeout = TimeSpan.FromMinutes(10);
+        }
+
+        public async Task<List<DrugProduct>> SearchProductAsync(string productName)
+        {
+            try
+            {
+                _logger.LogInformation("Searching for product in FDA data files: {ProductName}", productName);
+                
+                var allProducts = await GetAllFDAProductsAsync();
+                
+                if (allProducts == null || !allProducts.Any())
+                {
+                    _logger.LogWarning("No FDA products data available");
+                    return new List<DrugProduct>();
+                }
+
+                // Perform case-insensitive search
+                var searchTerm = productName.ToUpperInvariant().Trim();
+                var results = allProducts
+                    .Where(p => 
+                        p.ActiveIngredient.ToUpperInvariant().Contains(searchTerm) ||
+                        p.ProprietaryName.ToUpperInvariant().Contains(searchTerm) ||
+                        p.ApplicationNumber.ToUpperInvariant().Contains(searchTerm) ||
+                        p.ApplicationHolder.ToUpperInvariant().Contains(searchTerm))
+                    .OrderBy(p => p.ProprietaryName)
+                    .Take(100) // Limit results for performance
+                    .ToList();
+
+                _logger.LogInformation("Found {Count} results for {ProductName}", results.Count, productName);
+                return results;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error searching FDA data files for {ProductName}", productName);
+                throw;
+            }
+        }
+
+        private async Task<List<DrugProduct>?> GetAllFDAProductsAsync()
+        {
+            // Check cache first
+            if (_cache.TryGetValue(PRODUCTS_CACHE_KEY, out List<DrugProduct>? cachedData) && cachedData != null)
+            {
+                _logger.LogInformation("Using cached FDA products data ({Count} products)", cachedData.Count);
+                return cachedData;
+            }
+
+            try
+            {
+                _logger.LogInformation("Downloading FDA Orange Book products data file...");
+                
+                // Download the ZIP file
+                using var response = await _httpClient.GetAsync(FDA_PRODUCTS_ZIP_URL);
+                response.EnsureSuccessStatusCode();
+                
+                _logger.LogInformation("Downloaded {Size} bytes", response.Content.Headers.ContentLength ?? 0);
+
+                using var zipStream = await response.Content.ReadAsStreamAsync();
+                using var archive = new ZipArchive(zipStream, ZipArchiveMode.Read);
+                
+                // Look for the products.txt file in the ZIP
+                var productsEntry = archive.Entries.FirstOrDefault(e => 
+                    e.Name.Equals("products.txt", StringComparison.OrdinalIgnoreCase));
+
+                if (productsEntry == null)
+                {
+                    _logger.LogError("products.txt file not found in FDA ZIP archive");
+                    var entryNames = string.Join(", ", archive.Entries.Select(e => e.Name));
+                    _logger.LogInformation("Available files in ZIP: {Files}", entryNames);
+                    return null;
+                }
+
+                _logger.LogInformation("Parsing products.txt file...");
+                
+                var products = new List<DrugProduct>();
+                using var entryStream = productsEntry.Open();
+                using var reader = new StreamReader(entryStream);
+                
+                // Skip header line
+                var headerLine = await reader.ReadLineAsync();
+                _logger.LogInformation("Header: {Header}", headerLine);
+                
+                int lineNumber = 1;
+                while (!reader.EndOfStream)
+                {
+                    var line = await reader.ReadLineAsync();
+                    lineNumber++;
+                    
+                    if (string.IsNullOrWhiteSpace(line)) continue;
+
+                    var product = ParseProductLine(line, lineNumber);
+                    if (product != null)
+                    {
+                        products.Add(product);
+                    }
+                }
+
+                _logger.LogInformation("Successfully parsed {Count} products from FDA data file", products.Count);
+                
+                // Cache the data
+                _cache.Set(PRODUCTS_CACHE_KEY, products, TimeSpan.FromHours(CACHE_HOURS));
+                
+                return products;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Failed to download/parse FDA products data");
+                throw;
+            }
+        }
+
+        private DrugProduct? ParseProductLine(string line, int lineNumber)
+        {
+            try
+            {
+                // FDA products.txt is tab-delimited with specific columns
+                // Format: Ingredient~DF_Route~Trade_Name~Applicant~Strength~Appl_Type~Appl_No~Product_No~TE_Code~Approval_Date~RLD~Type~Applicant_Full_Name
+                var fields = line.Split('~');
+                
+                if (fields.Length < 8)
+                {
+                    _logger.LogDebug("Line {LineNumber} has {Count} fields, expected at least 8", lineNumber, fields.Length);
+                    return null;
+                }
+
+                // Map to our DrugProduct model
+                return new DrugProduct
+                {
+                    ActiveIngredient = CleanField(fields[0]), // Ingredient
+                    ProprietaryName = CleanField(fields[2]), // Trade_Name
+                    ApplicationNumber = CleanField(fields[6]), // Appl_No
+                    DosageForm = ExtractDosageForm(CleanField(fields[1])), // DF_Route
+                    Route = ExtractRoute(CleanField(fields[1])), // DF_Route
+                    Strength = CleanField(fields[4]), // Strength
+                    RsRldStatus = CleanField(fields[10]), // RLD
+                    ApplicationHolder = fields.Length > 12 ? CleanField(fields[12]) : CleanField(fields[3]) // Applicant_Full_Name or Applicant
+                };
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "Failed to parse line {LineNumber}: {Line}", lineNumber, line?.Substring(0, Math.Min(100, line.Length ?? 0)));
+                return null;
+            }
+        }
+
+        private string CleanField(string? field)
+        {
+            return field?.Trim() ?? string.Empty;
+        }
+
+        private string ExtractDosageForm(string dfRoute)
+        {
+            // DF_Route format is typically "DOSAGE_FORM;ROUTE"
+            var parts = dfRoute.Split(';');
+            return parts.Length > 0 ? parts[0].Trim() : dfRoute;
+        }
+
+        private string ExtractRoute(string dfRoute)
+        {
+            // DF_Route format is typically "DOSAGE_FORM;ROUTE"
+            var parts = dfRoute.Split(';');
+            return parts.Length > 1 ? parts[1].Trim() : "ORAL"; // Default to ORAL if not specified
+        }
+
+        public string GenerateCsv(List<DrugProduct> products)
+        {
+            var csv = new StringBuilder();
+            
+            csv.AppendLine("Active Ingredient,Proprietary Name,Application Number,Dosage Form,Route,Strength,RS/RLD Status,Application Holder");
+            
+            foreach (var product in products)
+            {
+                csv.AppendLine($"\"{EscapeCsv(product.ActiveIngredient)}\",\"{EscapeCsv(product.ProprietaryName)}\"," +
+                              $"\"{EscapeCsv(product.ApplicationNumber)}\",\"{EscapeCsv(product.DosageForm)}\"," +
+                              $"\"{EscapeCsv(product.Route)}\",\"{EscapeCsv(product.Strength)}\"," +
+                              $"\"{EscapeCsv(product.RsRldStatus)}\",\"{EscapeCsv(product.ApplicationHolder)}\"");
+            }
+            
+            return csv.ToString();
+        }
+
+        private string EscapeCsv(string value)
+        {
+            return value?.Replace("\"", "\"\"") ?? "";
+        }
+
+        /// <summary>
+        /// Get statistics about the loaded FDA data
+        /// </summary>
+        public async Task<FDADataStats> GetDataStatsAsync()
+        {
+            var products = await GetAllFDAProductsAsync();
+            
+            if (products == null || !products.Any())
+            {
+                return new FDADataStats();
+            }
+
+            return new FDADataStats
+            {
+                TotalProducts = products.Count,
+                UniqueActiveIngredients = products.Select(p => p.ActiveIngredient).Distinct().Count(),
+                UniqueApplicationHolders = products.Select(p => p.ApplicationHolder).Distinct().Count(),
+                LastUpdated = DateTime.UtcNow // In real implementation, get from file metadata
+            };
+        }
+    }
+
+    public class FDADataStats
+    {
+        public int TotalProducts { get; set; }
+        public int UniqueActiveIngredients { get; set; }
+        public int UniqueApplicationHolders { get; set; }
+        public DateTime LastUpdated { get; set; }
+    }
+}

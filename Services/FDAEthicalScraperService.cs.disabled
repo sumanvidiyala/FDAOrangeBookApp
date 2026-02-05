@@ -1,0 +1,287 @@
+using FDAOrangeBookApp.Models;
+using HtmlAgilityPack;
+using System.Text;
+
+namespace FDAOrangeBookApp.Services
+{
+    /// <summary>
+    /// Ethical web scraper with proper delays and retry logic
+    /// Use this only if data files and API are not available
+    /// </summary>
+    public class FDAEthicalScraperService
+    {
+        private const string SEARCH_URL = "https://www.accessdata.fda.gov/scripts/cder/ob/search_product.cfm";
+        private readonly HttpClient _httpClient;
+        private readonly ILogger<FDAEthicalScraperService> _logger;
+        private static readonly SemaphoreSlim RequestSemaphore = new(1, 1); // Only 1 request at a time
+        private static DateTime LastRequestTime = DateTime.MinValue;
+        private const int MIN_DELAY_SECONDS = 10; // Wait at least 10 seconds between requests
+
+        public FDAEthicalScraperService(HttpClient httpClient, ILogger<FDAEthicalScraperService> logger)
+        {
+            _httpClient = httpClient;
+            _logger = logger;
+            
+            // Configure HttpClient to be more respectful
+            _httpClient.Timeout = TimeSpan.FromMinutes(2);
+            
+            // Use realistic browser headers
+            _httpClient.DefaultRequestHeaders.Clear();
+            _httpClient.DefaultRequestHeaders.Add("User-Agent", 
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+            _httpClient.DefaultRequestHeaders.Add("Accept", 
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8");
+            _httpClient.DefaultRequestHeaders.Add("Accept-Language", "en-US,en;q=0.9");
+            _httpClient.DefaultRequestHeaders.Add("Accept-Encoding", "gzip, deflate, br");
+            _httpClient.DefaultRequestHeaders.Add("DNT", "1");
+            _httpClient.DefaultRequestHeaders.Add("Connection", "keep-alive");
+            _httpClient.DefaultRequestHeaders.Add("Upgrade-Insecure-Requests", "1");
+            _httpClient.DefaultRequestHeaders.Add("Sec-Fetch-Dest", "document");
+            _httpClient.DefaultRequestHeaders.Add("Sec-Fetch-Mode", "navigate");
+            _httpClient.DefaultRequestHeaders.Add("Sec-Fetch-Site", "none");
+            _httpClient.DefaultRequestHeaders.Add("Sec-Fetch-User", "?1");
+        }
+
+        public async Task<List<DrugProduct>> SearchProductAsync(string productName)
+        {
+            // Enforce rate limiting
+            await RequestSemaphore.WaitAsync();
+            
+            try
+            {
+                // Ensure minimum delay between requests
+                var timeSinceLastRequest = DateTime.UtcNow - LastRequestTime;
+                if (timeSinceLastRequest.TotalSeconds < MIN_DELAY_SECONDS)
+                {
+                    var delayNeeded = TimeSpan.FromSeconds(MIN_DELAY_SECONDS) - timeSinceLastRequest;
+                    _logger.LogInformation("Waiting {Seconds} seconds before next request (rate limiting)", delayNeeded.TotalSeconds);
+                    await Task.Delay(delayNeeded);
+                }
+
+                _logger.LogInformation("Ethically scraping FDA for product: {ProductName}", productName);
+                
+                var results = await AttemptScrapeWithRetry(productName, maxRetries: 3);
+                
+                LastRequestTime = DateTime.UtcNow;
+                return results;
+            }
+            finally
+            {
+                RequestSemaphore.Release();
+            }
+        }
+
+        private async Task<List<DrugProduct>> AttemptScrapeWithRetry(string productName, int maxRetries)
+        {
+            Exception? lastException = null;
+            
+            for (int attempt = 1; attempt <= maxRetries; attempt++)
+            {
+                try
+                {
+                    _logger.LogInformation("Attempt {Attempt} of {MaxRetries} for {ProductName}", 
+                        attempt, maxRetries, productName);
+
+                    // Try different request methods
+                    var results = attempt switch
+                    {
+                        1 => await TryGetRequest(productName),
+                        2 => await TryPostRequest(productName),
+                        _ => await TryGetRequestWithSession(productName)
+                    };
+
+                    if (results.Any())
+                    {
+                        _logger.LogInformation("Successfully found {Count} results on attempt {Attempt}", 
+                            results.Count, attempt);
+                        return results;
+                    }
+                    
+                    _logger.LogWarning("No results found on attempt {Attempt}", attempt);
+                }
+                catch (Exception ex)
+                {
+                    lastException = ex;
+                    _logger.LogWarning(ex, "Attempt {Attempt} failed: {Message}", attempt, ex.Message);
+                    
+                    if (attempt < maxRetries)
+                    {
+                        var delay = TimeSpan.FromSeconds(Math.Pow(2, attempt) * 5); // Exponential backoff
+                        _logger.LogInformation("Waiting {Seconds} seconds before retry", delay.TotalSeconds);
+                        await Task.Delay(delay);
+                    }
+                }
+            }
+
+            _logger.LogError("All {MaxRetries} attempts failed for {ProductName}", maxRetries, productName);
+            throw new InvalidOperationException($"Failed to scrape FDA data after {maxRetries} attempts. " +
+                "The FDA website may be blocking requests or has changed structure.", lastException);
+        }
+
+        private async Task<List<DrugProduct>> TryGetRequest(string productName)
+        {
+            var url = $"{SEARCH_URL}?DrugName={Uri.EscapeDataString(productName)}&Search_Button=Submit";
+            
+            var response = await _httpClient.GetAsync(url);
+            response.EnsureSuccessStatusCode();
+            
+            var html = await response.Content.ReadAsStringAsync();
+            return ParseResults(html, productName);
+        }
+
+        private async Task<List<DrugProduct>> TryPostRequest(string productName)
+        {
+            var formData = new FormUrlEncodedContent(new[]
+            {
+                new KeyValuePair<string, string>("DrugName", productName.Trim()),
+                new KeyValuePair<string, string>("Search_Button", "Submit")
+            });
+
+            var response = await _httpClient.PostAsync(SEARCH_URL, formData);
+            response.EnsureSuccessStatusCode();
+            
+            var html = await response.Content.ReadAsStringAsync();
+            return ParseResults(html, productName);
+        }
+
+        private async Task<List<DrugProduct>> TryGetRequestWithSession(string productName)
+        {
+            // First, get the main page to establish session
+            var mainPageResponse = await _httpClient.GetAsync("https://www.accessdata.fda.gov/scripts/cder/ob/index.cfm");
+            mainPageResponse.EnsureSuccessStatusCode();
+
+            // Then perform the search
+            return await TryGetRequest(productName);
+        }
+
+        private List<DrugProduct> ParseResults(string html, string productName)
+        {
+            var results = new List<DrugProduct>();
+
+            // Check for blocking/challenges
+            if (html.Contains("Challenge Validation") || html.Contains("captcha") || 
+                html.Contains("Access Denied") || html.Contains("blocked"))
+            {
+                throw new InvalidOperationException("Request was blocked by anti-bot protection");
+            }
+
+            var doc = new HtmlDocument();
+            doc.LoadHtml(html);
+
+            // Try multiple table selectors
+            var table = FindResultsTable(doc);
+            if (table == null)
+            {
+                _logger.LogWarning("No results table found in HTML response");
+                return results;
+            }
+
+            var rows = table.SelectNodes(".//tr")?.Skip(1)?.Where(r => r.SelectNodes(".//td")?.Count >= 6);
+            
+            if (rows == null || !rows.Any())
+            {
+                _logger.LogWarning("No data rows found in results table");
+                return results;
+            }
+
+            foreach (var row in rows)
+            {
+                try
+                {
+                    var product = ParseTableRow(row);
+                    if (product != null && !string.IsNullOrWhiteSpace(product.ActiveIngredient))
+                    {
+                        results.Add(product);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogDebug(ex, "Failed to parse table row");
+                }
+            }
+
+            _logger.LogInformation("Parsed {Count} products from HTML", results.Count);
+            return results;
+        }
+
+        private HtmlNode? FindResultsTable(HtmlDocument doc)
+        {
+            // Multiple strategies to find the results table
+            var selectors = new[]
+            {
+                "//table[contains(@class, 'table')]",
+                "//table[.//th[contains(text(), 'Active Ingredient')]]",
+                "//table[.//th[contains(text(), 'Proprietary')]]",
+                "//table[.//td[contains(text(), 'Active Ingredient')]]",
+                "//form//table",
+                "//table[position()=last()]", // Sometimes it's the last table
+                "//table[count(.//tr) > 2]" // Table with multiple rows
+            };
+
+            foreach (var selector in selectors)
+            {
+                var table = doc.DocumentNode.SelectSingleNode(selector);
+                if (table != null)
+                {
+                    _logger.LogDebug("Found results table using selector: {Selector}", selector);
+                    return table;
+                }
+            }
+
+            return null;
+        }
+
+        private DrugProduct? ParseTableRow(HtmlNode row)
+        {
+            var cols = row.SelectNodes(".//td")?.ToList();
+            if (cols == null || cols.Count < 6) return null;
+
+            // Flexible parsing - adjust indices based on actual table structure
+            return new DrugProduct
+            {
+                ActiveIngredient = CleanText(cols[0].InnerText),
+                ProprietaryName = CleanText(cols[1].InnerText),
+                ApplicationNumber = ExtractText(cols[2]),
+                DosageForm = cols.Count > 3 ? CleanText(cols[3].InnerText) : "",
+                Route = cols.Count > 4 ? CleanText(cols[4].InnerText) : "",
+                Strength = cols.Count > 5 ? CleanText(cols[5].InnerText) : "",
+                RsRldStatus = cols.Count > 6 ? CleanText(cols[6].InnerText) : "",
+                ApplicationHolder = cols.Count > 7 ? CleanText(cols[7].InnerText) : ""
+            };
+        }
+
+        private string CleanText(string? text)
+        {
+            return text?.Trim()
+                .Replace("\n", " ")
+                .Replace("\r", "")
+                .Replace("\t", " ")
+                .Replace("  ", " ") ?? "";
+        }
+
+        private string ExtractText(HtmlNode cell)
+        {
+            // Extract text from links if present, otherwise get cell text
+            var link = cell.SelectSingleNode(".//a");
+            return link != null ? CleanText(link.InnerText) : CleanText(cell.InnerText);
+        }
+
+        public string GenerateCsv(List<DrugProduct> products)
+        {
+            var csv = new StringBuilder();
+            csv.AppendLine("Active Ingredient,Proprietary Name,Application Number,Dosage Form,Route,Strength,RS/RLD Status,Application Holder");
+            
+            foreach (var product in products)
+            {
+                csv.AppendLine($"\"{EscapeCsv(product.ActiveIngredient)}\",\"{EscapeCsv(product.ProprietaryName)}\"," +
+                              $"\"{EscapeCsv(product.ApplicationNumber)}\",\"{EscapeCsv(product.DosageForm)}\"," +
+                              $"\"{EscapeCsv(product.Route)}\",\"{EscapeCsv(product.Strength)}\"," +
+                              $"\"{EscapeCsv(product.RsRldStatus)}\",\"{EscapeCsv(product.ApplicationHolder)}\"");
+            }
+            
+            return csv.ToString();
+        }
+
+        private string EscapeCsv(string value) => value?.Replace("\"", "\"\"") ?? "";
+    }
+}

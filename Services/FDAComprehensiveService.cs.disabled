@@ -1,0 +1,177 @@
+using FDAOrangeBookApp.Models;
+
+namespace FDAOrangeBookApp.Services
+{
+    /// <summary>
+    /// Comprehensive FDA service that tries multiple data sources in order of preference:
+    /// 1. FDA Data Files (most reliable)
+    /// 2. FDA API (if available) 
+    /// 3. Ethical web scraping (last resort)
+    /// 4. Sample data (fallback)
+    /// </summary>
+    public class FDAComprehensiveService
+    {
+        private readonly FDADataFileService _dataFileService;
+        private readonly FDAAPIService _apiService;
+        private readonly FDAEthicalScraperService _scraperService;
+        private readonly FDAAlternativeService _alternativeService;
+        private readonly ILogger<FDAComprehensiveService> _logger;
+
+        public FDAComprehensiveService(
+            FDADataFileService dataFileService,
+            FDAAPIService apiService,
+            FDAEthicalScraperService scraperService,
+            FDAAlternativeService alternativeService,
+            ILogger<FDAComprehensiveService> logger)
+        {
+            _dataFileService = dataFileService;
+            _apiService = apiService;
+            _scraperService = scraperService;
+            _alternativeService = alternativeService;
+            _logger = logger;
+        }
+
+        public async Task<SearchResult> SearchProductAsync(string productName)
+        {
+            var searchResult = new SearchResult
+            {
+                SearchTerm = productName,
+                SearchTime = DateTime.UtcNow
+            };
+
+            _logger.LogInformation("Starting comprehensive search for: {ProductName}", productName);
+
+            // Method 1: Try FDA Data Files (most reliable)
+            try
+            {
+                _logger.LogInformation("Attempting FDA Data Files method...");
+                searchResult.Products = await _dataFileService.SearchProductAsync(productName);
+                searchResult.DataSource = "FDA Data Files";
+                searchResult.Success = true;
+                
+                _logger.LogInformation("✅ FDA Data Files successful: {Count} results", searchResult.Products.Count);
+                return searchResult;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "❌ FDA Data Files failed: {Message}", ex.Message);
+                searchResult.Errors.Add($"FDA Data Files: {ex.Message}");
+            }
+
+            // Method 2: Try FDA API (if available)
+            try
+            {
+                _logger.LogInformation("Attempting FDA API method...");
+                searchResult.Products = await _apiService.SearchProductAsync(productName);
+                searchResult.DataSource = "FDA API";
+                searchResult.Success = true;
+                
+                _logger.LogInformation("✅ FDA API successful: {Count} results", searchResult.Products.Count);
+                return searchResult;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "❌ FDA API failed: {Message}", ex.Message);
+                searchResult.Errors.Add($"FDA API: {ex.Message}");
+            }
+
+            // Method 3: Try Ethical Web Scraping (last resort)
+            try
+            {
+                _logger.LogInformation("Attempting ethical web scraping method...");
+                searchResult.Products = await _scraperService.SearchProductAsync(productName);
+                searchResult.DataSource = "Web Scraping";
+                searchResult.Success = true;
+                
+                _logger.LogInformation("✅ Web scraping successful: {Count} results", searchResult.Products.Count);
+                return searchResult;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "❌ Web scraping failed: {Message}", ex.Message);
+                searchResult.Errors.Add($"Web Scraping: {ex.Message}");
+            }
+
+            // Method 4: Fallback to Sample Data
+            try
+            {
+                _logger.LogInformation("Using sample data as fallback...");
+                searchResult.Products = await _alternativeService.SearchProductAsync(productName);
+                searchResult.DataSource = "Sample Data";
+                searchResult.Success = true;
+                searchResult.IsFallback = true;
+                
+                _logger.LogInformation("✅ Sample data fallback: {Count} results", searchResult.Products.Count);
+                return searchResult;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "❌ Even sample data failed: {Message}", ex.Message);
+                searchResult.Errors.Add($"Sample Data: {ex.Message}");
+            }
+
+            // If all methods failed
+            searchResult.Success = false;
+            searchResult.DataSource = "None";
+            searchResult.Products = new List<DrugProduct>();
+            
+            _logger.LogError("❌ All FDA data retrieval methods failed for: {ProductName}", productName);
+            return searchResult;
+        }
+
+        public async Task<string> GetDataSourceInfoAsync()
+        {
+            var info = new List<string>();
+
+            // Check FDA Data Files
+            try
+            {
+                var stats = await _dataFileService.GetDataStatsAsync();
+                info.Add($"✅ FDA Data Files: {stats.TotalProducts:N0} products available");
+            }
+            catch
+            {
+                info.Add("❌ FDA Data Files: Not available");
+            }
+
+            // Check FDA API
+            try
+            {
+                // Try a simple test query
+                await _apiService.SearchProductAsync("test");
+                info.Add("✅ FDA API: Available");
+            }
+            catch
+            {
+                info.Add("❌ FDA API: Not available or rate limited");
+            }
+
+            info.Add("✅ Web Scraping: Available (with rate limiting)");
+            info.Add("✅ Sample Data: Always available");
+
+            return string.Join("\n", info);
+        }
+    }
+
+    public class SearchResult
+    {
+        public string SearchTerm { get; set; } = "";
+        public List<DrugProduct> Products { get; set; } = new();
+        public string DataSource { get; set; } = "";
+        public bool Success { get; set; }
+        public bool IsFallback { get; set; }
+        public DateTime SearchTime { get; set; }
+        public List<string> Errors { get; set; } = new();
+        
+        public string GetStatusMessage()
+        {
+            if (!Success)
+                return "❌ All data sources failed";
+            
+            if (IsFallback)
+                return $"⚠️ Using {DataSource} (other sources unavailable)";
+            
+            return $"✅ Results from {DataSource}";
+        }
+    }
+}

@@ -1,0 +1,14 @@
+{
+  "dotnet.completion.showCompletionItemsFromUnimportedNamespaces": true,
+  "dotnet.symbolSearch.searchReferenceAssemblies": true,
+  "omnisharp.enableEditorConfigSupport": true,
+  "omnisharp.enableRoslynAnalyzers": true,
+  "files.exclude": {
+    "**/bin": true,
+    "**/obj": true
+  },
+  "files.watcherExclude": {
+    "**/bin/**": true,
+    "**/obj/**": true
+  }
+}

@@ -1,0 +1,127 @@
+@page
+@model IndexModel
+@{
+    ViewData["Title"] = "FDA Orange Book Search";
+}
+
+<div class="container mt-5">
+    <div class="row">
+        <div class="col-md-10 offset-md-1">
+            <div class="card shadow">
+                <div class="card-header bg-primary text-white">
+                    <h2 class="mb-0">
+                        <i class="bi bi-search"></i> FDA Orange Book Search
+                    </h2>
+                </div>
+                <div class="card-body">
+                    <div class="alert alert-info" role="alert">
+                        <i class="bi bi-info-circle"></i>
+                        <strong>openFDA API:</strong> This application uses the official FDA openFDA API to retrieve real-time drug information. 
+                        Search for drugs like <strong>ADVIL</strong>, <strong>TYLENOL</strong>, <strong>ASPIRIN</strong>, or <strong>BUDESONIDE</strong> to see results.
+                        <br><small class="text-muted">Rate limited to 240 requests per minute per the FDA API policy.</small>
+                    </div>
+                    
+                    <p class="text-muted">
+                        Search for drug products using the official FDA openFDA API and retrieve detailed information 
+                        including active ingredients, application numbers, dosage forms, and more.
+                    </p>
+
+                    <form method="post">
+                        <div class="row g-3 align-items-end">
+                            <div class="col-md-8">
+                                <label for="ProductName" class="form-label fw-bold">Product Name</label>
+                                <input type="text" 
+                                       class="form-control form-control-lg" 
+                                       id="ProductName" 
+                                       name="ProductName" 
+                                       asp-for="ProductName"
+                                       placeholder="e.g., Budesonide, Lisinopril, Metformin" 
+                                       required>
+                            </div>
+                            <div class="col-md-4">
+                                <button type="submit" 
+                                        asp-page-handler="Search" 
+                                        class="btn btn-primary btn-lg w-100">
+                                    <i class="bi bi-search"></i> Search
+                                </button>
+                            </div>
+                        </div>
+                    </form>
+
+                    @if (!string.IsNullOrEmpty(Model.ErrorMessage))
+                    {
+                        <div class="alert alert-warning alert-dismissible fade show mt-3" role="alert">
+                            <i class="bi bi-exclamation-triangle"></i> @Model.ErrorMessage
+                            <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
+                        </div>
+                    }
+
+                    @if (Model.HasSearched && Model.SearchResults.Count > 0)
+                    {
+                        <div class="mt-4">
+                            <div class="d-flex justify-content-between align-items-center mb-3">
+                                <h4 class="mb-0">
+                                    Search Results 
+                                    <span class="badge bg-success">@Model.SearchResults.Count found</span>
+                                </h4>
+                                <form method="post">
+                                    <input type="hidden" name="ProductName" value="@Model.ProductName" />
+                                    <button type="submit" 
+                                            asp-page-handler="DownloadCsv" 
+                                            class="btn btn-success">
+                                        <i class="bi bi-download"></i> Download CSV
+                                    </button>
+                                </form>
+                            </div>
+
+                            <div class="table-responsive">
+                                <table class="table table-hover table-striped">
+                                    <thead class="table-dark">
+                                        <tr>
+                                            <th>Active Ingredient</th>
+                                            <th>Proprietary Name</th>
+                                            <th>Application #</th>
+                                            <th>Dosage Form</th>
+                                            <th>Route</th>
+                                            <th>Strength</th>
+                                            <th>RS/RLD Status</th>
+                                            <th>Application Holder</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                        @foreach (var product in Model.SearchResults)
+                                        {
+                                            <tr>
+                                                <td>@product.ActiveIngredient</td>
+                                                <td><strong>@product.ProprietaryName</strong></td>
+                                                <td><code>@product.ApplicationNumber</code></td>
+                                                <td>@product.DosageForm</td>
+                                                <td>@product.Route</td>
+                                                <td>@product.Strength</td>
+                                                <td>
+                                                    @if (!string.IsNullOrEmpty(product.RsRldStatus))
+                                                    {
+                                                        <span class="badge bg-info">@product.RsRldStatus</span>
+                                                    }
+                                                </td>
+                                                <td><small>@product.ApplicationHolder</small></td>
+                                            </tr>
+                                        }
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    }
+                </div>
+            </div>
+
+            <div class="mt-4 text-center text-muted">
+                <small>
+                    <i class="bi bi-info-circle"></i> 
+                    Data sourced from the FDA Orange Book database. 
+                    Results are displayed in real-time from FDA's official database.
+                </small>
+            </div>
+        </div>
+    </div>
+</div>
